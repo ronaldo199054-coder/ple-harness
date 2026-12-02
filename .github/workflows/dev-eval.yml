@@ -1,0 +1,61 @@
+name: dev-eval
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Local-run model (gemini/<id> on the AI Studio free tier)"
+        default: "gemini/gemini-3.8-flash"
+      mode:
+        description: "check = kit check only; eval = run dev tasks"
+        default: "check"
+      tasks:
+        description: "Comma-separated dev task ids for eval (blank = all)"
+        default: ""
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+      - name: Clone benchmark kit
+        run: git clone --depth 1 https://github.com/google-research/ple.git ple
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+      - name: Local model for this run
+        run: |
+          sed -i "s#^model_api:.*#model_api: ${{ inputs.model }}#" entry/submission.yaml
+          git -C entry -c user.name=ci -c user.email=ci@example.com commit -am "ci: local model" || true
+      - name: Env file
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          printf 'HF_TOKEN=%s\nGEMINI_API_KEY=%s\n' "$HF_TOKEN" "$GEMINI_API_KEY" > ple/local.env
+      - name: kit check
+        if: inputs.mode == 'check'
+        working-directory: ple
+        run: uv run python -m kit check ../entry --env-file local.env
+      - name: Dev-set eval
+        if: inputs.mode == 'eval'
+        working-directory: ple
+        run: |
+          ARGS=""
+          if [ -n "${{ inputs.tasks }}" ]; then ARGS="--tasks ${{ inputs.tasks }}"; fi
+          uv run python eval/run.py ../entry --env-file local.env --out runs/ci $ARGS
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-${{ inputs.mode }}-${{ github.run_id }}
+          path: |
+            ple/runs/
+            entry/artifacts/
+          if-no-files-found: ignore
