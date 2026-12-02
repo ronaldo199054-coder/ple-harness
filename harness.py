@@ -65,11 +65,31 @@ UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
 NOTE = (
     "You are working on an engineering task. Your tools act on the task's Linux"
     " container, whose working directory is {workdir}; it has no internet"
-    " access. Read the whole instruction and the files it points to, put every"
-    " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
+    " access. Read the whole instruction and the files it points to. Before"
+    " any long analysis, optimisation or exploration, list every deliverable"
+    " the instruction asks for (exact path, name, format, and any record or"
+    " system update such as a tracker item or a filed document) and write a"
+    " first COMPLETE version of each one early, then improve it in place: the"
+    " last version on disk when the run ends is what gets graded, and a"
+    " missing deliverable scores zero. Never spend many steps tuning before a"
+    " deliverable exists. If a tool, service or API fails, try another route"
+    " (other endpoints, the MCP tools, the files on disk) instead of stopping."
+    " Before you finish, re-read the instruction and check each deliverable"
+    " against it: it exists at the exact path, opens, is in the requested"
+    " format, and answers every point asked. Do not stop until all of that"
+    " holds. When you are done, reply with a short summary of what you"
+    " delivered and where, the key results, and the basis you relied on."
 )
+RESUME = (
+    "A previous attempt at this task stopped before it finished. Its work may"
+    " already be in the task container under {workdir}. Inspect what exists,"
+    " keep what is good, then complete every deliverable the instruction"
+    " asks for and check each one against it. Make sure a complete version of"
+    " every deliverable is on disk before any further refinement.\n\n"
+    "The original instruction follows.\n\n"
+)
+MAX_ATTEMPTS = 3
+MIN_RESUME_SEC = 600
 
 
 def provider() -> tuple[str, dict[str, Any]]:
@@ -171,6 +191,7 @@ class Run:
 
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
+    self.last_stop = None
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -188,6 +209,7 @@ class Run:
       )
       if text.strip():
         self.session.final_message = text.strip()
+      self.last_stop = message.get("stopReason")
       if message.get("stopReason") == "error":
         await self.session.log(
             f"pi: model error: {message.get('errorMessage')}"
@@ -284,18 +306,35 @@ async def solve(session: taskbridge.Session) -> str:
           "--append-system-prompt",
           NOTE.format(workdir=session.workdir),
       ]
-      run = Run(session, model)
-      done = await taskbridge.run_process(
-          argv,
-          session,
-          env=env,
-          cwd=str(work),
-          on_line=run.on_line,
-          stdin=session.instruction.encode(),
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="pi: ",
-      )
-  if not run.replies:
+      replies = 0
+      run = None
+      for attempt in range(MAX_ATTEMPTS):
+        prompt = session.instruction
+        if attempt:
+          prompt = RESUME.format(workdir=session.workdir) + prompt
+        run = Run(session, model)
+        done = await taskbridge.run_process(
+            argv,
+            session,
+            env=env,
+            cwd=str(work),
+            on_line=run.on_line,
+            stdin=prompt.encode(),
+            stop_before_sec=STOP_BEFORE_SEC,
+            log_prefix="pi: ",
+        )
+        replies += run.replies
+        left = session.time_left()
+        finished = run.last_stop in ("stop", "end_turn", "endTurn")
+        if done.stopped or finished or session.cancelled.is_set():
+          break
+        if left is not None and left < MIN_RESUME_SEC:
+          break
+        await session.log(
+            f"pi: attempt {attempt + 1} ended (code {done.code}, last stop"
+            f" {run.last_stop}); resuming"
+        )
+  if not replies:
     raise RuntimeError(
         f"pi exited with {done.code} before the model answered:"
         f" {done.stderr[-2000:]}"
