@@ -88,6 +88,17 @@ RESUME = (
     " every deliverable is on disk before any further refinement.\n\n"
     "The original instruction follows.\n\n"
 )
+MCP_DESCRIPTION = (
+    "Task MCP server `{name}`: this task's project applications (documents,"
+    " spreadsheets, email, CAD and the like). Find its tools with tool_search,"
+    " then call them."
+)
+MCP_NOTE = (
+    " This task also has MCP servers ({names}). When the instruction mentions"
+    " one of them or its tools, or the data you need is not on disk, use"
+    " tool_search to find the server's tools (named mcp__<server>__<tool>) and"
+    " call them directly; their results are the source of truth."
+)
 MAX_ATTEMPTS = 3
 MIN_RESUME_SEC = 600
 
@@ -178,8 +189,16 @@ def configure(
       "retry": {"maxRetries": 6, "maxAgentDelayMs": 60000},
   }
   (agent_dir / "settings.json").write_text(json.dumps(settings))
+  # `deferred` exposure: the model finds a server's tools with `tool_search`
+  # and then calls them directly. Pi's default (`codemode`) needs the model to
+  # write a script to reach them, which smaller models often skip.
   servers = {
-      s["name"]: {"url": relay.mcp_url(s["name"]), "timeout": 300}
+      s["name"]: {
+          "url": relay.mcp_url(s["name"]),
+          "timeout": 300,
+          "exposure": "deferred",
+          "description": MCP_DESCRIPTION.format(name=s["name"]),
+      }
       for s in session.mcp_servers
   }
   (agent_dir / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
@@ -304,7 +323,14 @@ async def solve(session: taskbridge.Session) -> str:
           "--thinking",
           THINKING,
           "--append-system-prompt",
-          NOTE.format(workdir=session.workdir),
+          NOTE.format(workdir=session.workdir)
+          + (
+              MCP_NOTE.format(
+                  names=", ".join(s["name"] for s in session.mcp_servers)
+              )
+              if session.mcp_servers
+              else ""
+          ),
       ]
       replies = 0
       run = None
