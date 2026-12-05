@@ -19,12 +19,36 @@ jobs:
     steps:
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
-            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell \
-            /usr/local/share/chromium /usr/local/lib/node_modules /opt/az /opt/microsoft /opt/google || true
+          df -h / /mnt || true
+          # Preinstalled toolchains we never use (each is GBs on the hosted image).
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/share/vcpkg \
+            /usr/local/share/chromium /usr/local/lib/node_modules /opt/az /opt/microsoft /opt/google \
+            /usr/lib/jvm /usr/local/julia* /usr/share/miniconda /usr/local/aws-cli /usr/local/aws-sam-cli \
+            /opt/pipx /opt/mssql-tools /usr/share/az_* /usr/lib/google-cloud-sdk /usr/local/lib/heroku \
+            /etc/skel/.rustup /home/runner/.rustup /home/runner/.cargo /usr/local/graalvm /opt/actionarchivecache || true
           sudo apt-get clean || true
-          docker system prune -af || true
-          df -h /
+          docker system prune -af --volumes || true
+          docker builder prune -af || true
+          # Task images (freecad/libreoffice/JRE/mysql + per-MCP-server venvs, one with
+          # torch+CUDA) plus their BuildKit cache are what fill the disk. If /mnt is a
+          # separate filesystem, put Docker's data there so it does not share / with
+          # the runner, the HF task cache and runs/.
+          if mountpoint -q /mnt && [ "$(stat -c %d /mnt)" != "$(stat -c %d /)" ]; then
+            sudo systemctl stop docker docker.socket || true
+            sudo mkdir -p /mnt/docker
+            cfg=/etc/docker/daemon.json
+            [ -s "$cfg" ] || echo '{}' | sudo tee "$cfg" >/dev/null
+            sudo cp "$cfg" /tmp/daemon.json.bak
+            jq '. + {"data-root": "/mnt/docker"}' /tmp/daemon.json.bak | sudo tee "$cfg" >/dev/null
+            if ! sudo systemctl start docker; then
+              echo "docker did not start on /mnt; reverting to /var/lib/docker"
+              sudo cp /tmp/daemon.json.bak "$cfg"
+              sudo systemctl start docker
+            fi
+          fi
+          docker info --format 'docker data-root: {{.DockerRootDir}}'
+          df -h / /mnt || true
       - uses: actions/checkout@v4
         with:
           path: entry
@@ -49,10 +73,32 @@ jobs:
         if: inputs.mode == 'check'
         working-directory: ple
         run: uv run python -m kit check ../entry --env-file local.env
-      - name: Dev-set eval (named tasks)
+      - name: Dev-set eval (named tasks, one at a time)
         if: inputs.mode == 'eval'
         working-directory: ple
-        run: uv run python eval/run.py ../entry --env-file local.env --out runs/ci --tasks ${{ inputs.tasks }}
+        env:
+          TASK_IDS: ${{ inputs.tasks }}
+        run: |
+          rc=0
+          IFS=',' read -ra IDS <<< "$TASK_IDS"
+          for id in "${IDS[@]}"; do
+            id="$(echo "$id" | xargs)"
+            [ -n "$id" ] || continue
+            echo "::group::task $id"
+            df -h / /mnt 2>/dev/null || true
+            uv run python eval/run.py ../entry --env-file local.env --out "runs/ci/$id" --tasks "$id" || rc=1
+            docker system df || true
+            df -h / /mnt 2>/dev/null || true
+            # Free this task's footprint before the next one: staged task copy,
+            # containers, task/verifier/harness images and BuildKit cache.
+            rm -rf "runs/ci/$id/tasks"
+            docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
+            docker system prune -af --volumes >/dev/null 2>&1 || true
+            docker builder prune -af >/dev/null 2>&1 || true
+            echo "::endgroup::"
+          done
+          df -h / /mnt 2>/dev/null || true
+          exit $rc
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -61,6 +107,7 @@ jobs:
           path: |
             ple/runs/
             entry/artifacts/
+            !ple/runs/**/tasks/**
           if-no-files-found: ignore
   eval:
     if: inputs.mode == 'eval' && inputs.tasks == ''
@@ -86,12 +133,36 @@ jobs:
     steps:
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
-            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell \
-            /usr/local/share/chromium /usr/local/lib/node_modules /opt/az /opt/microsoft /opt/google || true
+          df -h / /mnt || true
+          # Preinstalled toolchains we never use (each is GBs on the hosted image).
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/share/vcpkg \
+            /usr/local/share/chromium /usr/local/lib/node_modules /opt/az /opt/microsoft /opt/google \
+            /usr/lib/jvm /usr/local/julia* /usr/share/miniconda /usr/local/aws-cli /usr/local/aws-sam-cli \
+            /opt/pipx /opt/mssql-tools /usr/share/az_* /usr/lib/google-cloud-sdk /usr/local/lib/heroku \
+            /etc/skel/.rustup /home/runner/.rustup /home/runner/.cargo /usr/local/graalvm /opt/actionarchivecache || true
           sudo apt-get clean || true
-          docker system prune -af || true
-          df -h /
+          docker system prune -af --volumes || true
+          docker builder prune -af || true
+          # Task images (freecad/libreoffice/JRE/mysql + per-MCP-server venvs, one with
+          # torch+CUDA) plus their BuildKit cache are what fill the disk. If /mnt is a
+          # separate filesystem, put Docker's data there so it does not share / with
+          # the runner, the HF task cache and runs/.
+          if mountpoint -q /mnt && [ "$(stat -c %d /mnt)" != "$(stat -c %d /)" ]; then
+            sudo systemctl stop docker docker.socket || true
+            sudo mkdir -p /mnt/docker
+            cfg=/etc/docker/daemon.json
+            [ -s "$cfg" ] || echo '{}' | sudo tee "$cfg" >/dev/null
+            sudo cp "$cfg" /tmp/daemon.json.bak
+            jq '. + {"data-root": "/mnt/docker"}' /tmp/daemon.json.bak | sudo tee "$cfg" >/dev/null
+            if ! sudo systemctl start docker; then
+              echo "docker did not start on /mnt; reverting to /var/lib/docker"
+              sudo cp /tmp/daemon.json.bak "$cfg"
+              sudo systemctl start docker
+            fi
+          fi
+          docker info --format 'docker data-root: {{.DockerRootDir}}'
+          df -h / /mnt || true
       - uses: actions/checkout@v4
         with:
           path: entry
@@ -112,11 +183,31 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           printf 'HF_TOKEN=%s\nGEMINI_API_KEY=%s\n' "$HF_TOKEN" "$GEMINI_API_KEY" > ple/local.env
-      - name: Dev-set eval (batch ${{ matrix.batch }})
+      - name: Dev-set eval (batch ${{ matrix.batch }}, one task at a time)
         working-directory: ple
+        env:
+          TASK_IDS: ${{ matrix.ids }}
         run: |
-          uv run python eval/run.py ../entry --env-file local.env --out runs/ci --tasks ${{ matrix.ids }}
-          df -h /
+          rc=0
+          IFS=',' read -ra IDS <<< "$TASK_IDS"
+          for id in "${IDS[@]}"; do
+            id="$(echo "$id" | xargs)"
+            [ -n "$id" ] || continue
+            echo "::group::task $id"
+            df -h / /mnt 2>/dev/null || true
+            uv run python eval/run.py ../entry --env-file local.env --out "runs/ci/$id" --tasks "$id" || rc=1
+            docker system df || true
+            df -h / /mnt 2>/dev/null || true
+            # Free this task's footprint before the next one: staged task copy,
+            # containers, task/verifier/harness images and BuildKit cache.
+            rm -rf "runs/ci/$id/tasks"
+            docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
+            docker system prune -af --volumes >/dev/null 2>&1 || true
+            docker builder prune -af >/dev/null 2>&1 || true
+            echo "::endgroup::"
+          done
+          df -h / /mnt 2>/dev/null || true
+          exit $rc
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -125,4 +216,5 @@ jobs:
           path: |
             ple/runs/
             entry/artifacts/
+            !ple/runs/**/tasks/**
           if-no-files-found: ignore
