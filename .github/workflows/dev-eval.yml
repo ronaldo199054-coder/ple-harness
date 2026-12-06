@@ -5,6 +5,9 @@ on:
       model:
         description: "Local-run model (gemini/<id> on the AI Studio free tier)"
         default: "gemini/gemini-3.8-flash"
+      model_base_url:
+        description: "Base URL for an openai-compatible/<model> (e.g. https://integrate.api.nvidia.com/v1); blank for gemini/*"
+        default: ""
       mode:
         description: "check = kit check only; eval = run dev tasks (blank tasks = all, in 6 batches on separate runners)"
         default: "check"
@@ -62,13 +65,18 @@ jobs:
       - name: Local model for this run
         run: |
           sed -i "s#^model_api:.*#model_api: ${{ inputs.model }}#" entry/submission.yaml
+          if [ -n "${{ inputs.model_base_url }}" ]; then
+            sed -i "/^model_base_url:/d" entry/submission.yaml
+            echo "model_base_url: ${{ inputs.model_base_url }}" >> entry/submission.yaml
+          fi
           git -C entry -c user.name=ci -c user.email=ci@example.com commit -am "ci: local model" || true
       - name: Env file
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
-          printf 'HF_TOKEN=%s\nGEMINI_API_KEY=%s\n' "$HF_TOKEN" "$GEMINI_API_KEY" > ple/local.env
+          printf 'HF_TOKEN=%s\nGEMINI_API_KEY=%s\nMODEL_API_KEY=%s\n' "$HF_TOKEN" "$GEMINI_API_KEY" "$MODEL_API_KEY" > ple/local.env
       - name: kit check
         if: inputs.mode == 'check'
         working-directory: ple
@@ -176,13 +184,18 @@ jobs:
       - name: Local model for this run
         run: |
           sed -i "s#^model_api:.*#model_api: ${{ inputs.model }}#" entry/submission.yaml
+          if [ -n "${{ inputs.model_base_url }}" ]; then
+            sed -i "/^model_base_url:/d" entry/submission.yaml
+            echo "model_base_url: ${{ inputs.model_base_url }}" >> entry/submission.yaml
+          fi
           git -C entry -c user.name=ci -c user.email=ci@example.com commit -am "ci: local model" || true
       - name: Env file
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
-          printf 'HF_TOKEN=%s\nGEMINI_API_KEY=%s\n' "$HF_TOKEN" "$GEMINI_API_KEY" > ple/local.env
+          printf 'HF_TOKEN=%s\nGEMINI_API_KEY=%s\nMODEL_API_KEY=%s\n' "$HF_TOKEN" "$GEMINI_API_KEY" "$MODEL_API_KEY" > ple/local.env
       - name: Dev-set eval (batch ${{ matrix.batch }}, one task at a time)
         working-directory: ple
         env:
