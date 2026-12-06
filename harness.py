@@ -36,6 +36,8 @@ import asyncio
 import json
 import os
 import pathlib
+import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -101,6 +103,44 @@ MCP_NOTE = (
 )
 MAX_ATTEMPTS = 3
 MIN_RESUME_SEC = 600
+# Rate-limit / quota stops. Pi's retry treats any error whose text says "quota
+# exceeded" or "billing" as permanent (pi-ai NON_RETRYABLE_PROVIDER_LIMIT_ERROR
+# _PATTERN), and the Gemini free tier's per-minute 429 says both, so Pi gives up
+# at once. These stops are waited out here and do not use up MAX_ATTEMPTS.
+RATE_LIMIT_RE = re.compile(
+    r"\b429\b|RESOURCE_EXHAUSTED|rate.?limit|too many requests|quota",
+    re.IGNORECASE,
+)
+# Errors that waiting cannot fix: a per-day quota. (A request bigger than the
+# per-minute token limit itself gets the same 429 text as a busy minute; it is
+# caught by MAX_DRY_RATE_LIMITS below.)
+HARD_LIMIT_RE = re.compile(r"PerDay|per day|daily", re.IGNORECASE)
+RETRY_IN_RE = re.compile(r"retry in ([0-9.]+)\s*s|retryDelay\W+([0-9.]+)s")
+MAX_RATE_LIMIT_RESUMES = 40
+# give up waiting after this many rate-limit stops in a row with no successful
+# model reply between them (the request no longer fits the per-minute limit)
+MAX_DRY_RATE_LIMITS = 4
+RATE_LIMIT_DEFAULT_WAIT_SEC = 65
+RATE_LIMIT_MAX_WAIT_SEC = 300
+CONTINUE = (
+    "Your previous turn was interrupted by a temporary model API error. Carry"
+    " on with the task from where you stopped; do not start over. Make sure a"
+    " complete version of every deliverable is on disk."
+)
+
+
+def rate_limit_wait(error: str | None) -> float | None:
+  """Returns seconds to wait before resuming after `error`, or None.
+
+  None means `error` is not a rate-limit or quota stop that waiting can clear.
+  """
+  if not error or not RATE_LIMIT_RE.search(error):
+    return None
+  if HARD_LIMIT_RE.search(error):
+    return None
+  m = RETRY_IN_RE.search(error)
+  wait = float(m.group(1) or m.group(2)) if m else RATE_LIMIT_DEFAULT_WAIT_SEC
+  return min(wait + 3 + random.uniform(0, 5), RATE_LIMIT_MAX_WAIT_SEC)
 
 
 def provider() -> tuple[str, dict[str, Any]]:
@@ -211,6 +251,8 @@ class Run:
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
     self.last_stop = None
+    self.last_error = None
+    self.ok_replies = 0
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -229,6 +271,9 @@ class Run:
       if text.strip():
         self.session.final_message = text.strip()
       self.last_stop = message.get("stopReason")
+      self.last_error = message.get("errorMessage")
+      if self.last_stop != "error":
+        self.ok_replies += 1
       if message.get("stopReason") == "error":
         await self.session.log(
             f"pi: model error: {message.get('errorMessage')}"
@@ -285,12 +330,14 @@ async def solve(session: taskbridge.Session) -> str:
       dir=os.environ.get("HOME") or None,
       ignore_cleanup_errors=True,
   ) as scratch:
-    agent_dir, work = (
+    agent_dir, work, sessions = (
         pathlib.Path(scratch) / "agent",
         pathlib.Path(scratch) / "work",
+        pathlib.Path(scratch) / "sessions",
     )
     agent_dir.mkdir()
     work.mkdir()
+    sessions.mkdir()
     async with taskbridge.Relay(session) as relay:
       env = relay.env()
       env.update(
@@ -309,7 +356,10 @@ async def solve(session: taskbridge.Session) -> str:
           "--print",
           "--mode",
           "json",
-          "--no-session",
+          # keep the conversation so a resume after a rate-limit stop can
+          # continue it (`--continue`) instead of starting over
+          "--session-dir",
+          str(sessions),
           "-nc",
           "-ns",
           "-np",
@@ -334,13 +384,20 @@ async def solve(session: taskbridge.Session) -> str:
       ]
       replies = 0
       run = None
-      for attempt in range(MAX_ATTEMPTS):
-        prompt = session.instruction
-        if attempt:
-          prompt = RESUME.format(workdir=session.workdir) + prompt
+      attempt = 0
+      rate_limited = 0
+      dry = 0
+      cont = False
+      while attempt < MAX_ATTEMPTS:
+        if cont:
+          prompt, args = CONTINUE, argv + ["--continue"]
+        else:
+          prompt, args = session.instruction, argv
+          if attempt or rate_limited:
+            prompt = RESUME.format(workdir=session.workdir) + prompt
         run = Run(session, model)
         done = await taskbridge.run_process(
-            argv,
+            args,
             session,
             env=env,
             cwd=str(work),
@@ -354,10 +411,34 @@ async def solve(session: taskbridge.Session) -> str:
         finished = run.last_stop in ("stop", "end_turn", "endTurn")
         if done.stopped or finished or session.cancelled.is_set():
           break
+        wait = (
+            rate_limit_wait(run.last_error)
+            if run.last_stop == "error"
+            else None
+        )
+        dry = 0 if run.ok_replies else dry + 1
+        if (
+            wait is not None
+            and rate_limited < MAX_RATE_LIMIT_RESUMES
+            and dry <= MAX_DRY_RATE_LIMITS
+        ):
+          if left is not None and left < wait + MIN_RESUME_SEC:
+            break
+          rate_limited += 1
+          # continue the saved conversation when Pi got far enough to save one
+          cont = run.ok_replies > 0 or cont
+          await session.log(
+              f"pi: rate limited ({rate_limited}/{MAX_RATE_LIMIT_RESUMES});"
+              f" waiting {wait:.0f}s, then {'continuing' if cont else 'restarting'}"
+          )
+          await asyncio.sleep(wait)
+          continue
         if left is not None and left < MIN_RESUME_SEC:
           break
+        attempt += 1
+        cont = False
         await session.log(
-            f"pi: attempt {attempt + 1} ended (code {done.code}, last stop"
+            f"pi: attempt {attempt} ended (code {done.code}, last stop"
             f" {run.last_stop}); resuming"
         )
   if not replies:
