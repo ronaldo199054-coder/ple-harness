@@ -253,6 +253,135 @@ def configure(
   (agent_dir / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
   return name, model
 
+# --- enforced verification (harness-side, not prompt-only) ---
+# After pi says it is done, the harness itself checks every file pi created or
+# changed in the task container, and runs one adversarial review turn. Failures
+# are fed back into the same pi conversation and pi must fix them.
+MAX_REVIEW_ROUNDS = 3
+MIN_REVIEW_SEC = 900  # need this much time left to start a review round
+VERIFY_TIMEOUT_SEC = 300
+MARK = "/tmp/.harness_start_mark"
+VERIFY_PY = r"""
+import os, sys, json, zipfile, subprocess, tempfile, py_compile, io
+wd = sys.argv[1]; mark = sys.argv[2]
+since = os.path.getmtime(mark) if os.path.exists(mark) else 0
+SKIP = ('node_modules', '.git', '__pycache__', '.cache', 'site-packages')
+fails, oks, changed = [], [], []
+def ifc_check(path, label):
+    try:
+        import ifcopenshell, ifcopenshell.validate
+    except Exception as e:
+        oks.append(label + ': ifcopenshell not importable, IFC schema not checked'); return
+    try:
+        f = ifcopenshell.open(path)
+        log = ifcopenshell.validate.json_logger()
+        try:
+            ifcopenshell.validate.validate(f, log, express_rules=True)
+        except TypeError:
+            ifcopenshell.validate.validate(f, log)
+        st = log.statements
+        if st:
+            msgs = '; '.join(str(x.get('message', x) if isinstance(x, dict) else x)[:160] for x in st[:8])
+            fails.append(f'{label}: IFC schema validation reports {len(st)} issue(s): {msgs}')
+        else:
+            oks.append(f'{label}: IFC valid, {len(list(f))} entities')
+    except Exception as e:
+        fails.append(f'{label}: IFC cannot be opened/validated: {e!s:.300}')
+def json_check(data, label):
+    try:
+        obj = json.loads(data)
+    except Exception as e:
+        fails.append(f'{label}: invalid JSON: {e!s:.200}'); return
+    if isinstance(obj, dict):
+        nodes = obj.get('nodes') or obj.get('vertices')
+        edges = obj.get('edges') or obj.get('links')
+        if isinstance(nodes, list) and isinstance(edges, list):
+            ids = set()
+            for n in nodes:
+                if isinstance(n, dict):
+                    for k in ('id', 'name', 'key'):
+                        if k in n: ids.add(str(n[k])); break
+                else: ids.add(str(n))
+            bad = []
+            for e in edges:
+                if isinstance(e, dict):
+                    for k in ('source', 'target', 'from', 'to', 'u', 'v', 'start', 'end'):
+                        if k in e and not isinstance(e[k], (dict, list)) and str(e[k]) not in ids: bad.append(f'{k}={e[k]}')
+            if bad:
+                fails.append(f'{label}: {len(bad)} edge endpoint(s) reference missing nodes, e.g. {bad[:6]}')
+    oks.append(f'{label}: JSON parses')
+def file_check(path, label, data=None):
+    low = label.lower()
+    try:
+        if data is None and os.path.getsize(path) == 0:
+            fails.append(f'{label}: file is empty'); return
+        if low.endswith('.ifc'):
+            if data is not None:
+                t = tempfile.NamedTemporaryFile(suffix='.ifc', delete=False); t.write(data); t.close(); path = t.name
+            ifc_check(path, label)
+        elif low.endswith('.json'):
+            json_check(data if data is not None else open(path, 'rb').read(), label)
+        elif low.endswith(('.zip', '.docx', '.xlsx', '.pptx')):
+            z = zipfile.ZipFile(io.BytesIO(data) if data is not None else path)
+            bad = z.testzip()
+            if bad: fails.append(f'{label}: corrupt member {bad}'); return
+            names = z.namelist()
+            if low.endswith('.zip'):
+                if not names: fails.append(f'{label}: zip is empty'); return
+                oks.append(f'{label}: zip ok, {len(names)} files: {names[:15]}')
+                for n in names:
+                    if not n.endswith('/'): file_check(None, f'{label}::{n}', z.read(n))
+            else:
+                oks.append(f'{label}: opens')
+        elif low.endswith('.py') and data is None:
+            py_compile.compile(path, doraise=True)
+            oks.append(f'{label}: compiles')
+            if os.path.basename(path).startswith('solution'):
+                out = os.path.join(tempfile.mkdtemp(), 'model.ifc')
+                r = subprocess.run([sys.executable, path, out], cwd=os.path.dirname(path), capture_output=True, text=True, timeout=180)
+                if r.returncode != 0:
+                    fails.append(f'{label}: `python {os.path.basename(path)} OUT` exits {r.returncode}: {(r.stderr or r.stdout)[-400:]}')
+                elif os.path.exists(out):
+                    ifc_check(out, f'{label} -> generated IFC')
+    except subprocess.TimeoutExpired:
+        fails.append(f'{label}: running it timed out after 180 s')
+    except Exception as e:
+        fails.append(f'{label}: check failed: {e!s:.300}')
+for root, dirs, files in os.walk(wd):
+    dirs[:] = [d for d in dirs if d not in SKIP and not d.startswith('.')]
+    for fn in files:
+        p = os.path.join(root, fn)
+        try:
+            if os.path.getmtime(p) > since: changed.append(p)
+        except OSError: pass
+for p in sorted(changed)[:200]:
+    file_check(p, os.path.relpath(p, wd))
+print(json.dumps({'changed': [os.path.relpath(p, wd) for p in changed][:200], 'fails': fails, 'oks': oks[:60]}))
+"""
+REVIEW = (
+    "The harness has independently checked your work. Do NOT stop yet.\n\n"
+    "{findings}\n\n"
+    "Now do a skeptical reviewer pass, as if a strict grader with hidden"
+    " tests will re-check everything:\n"
+    "1. Fix every FAILED item above first; re-run the same check until it passes.\n"
+    "2. Re-read the instruction line by line. For every requirement, write down"
+    " the evidence on disk that it is met. Anything without evidence is not met;"
+    " fix it.\n"
+    "3. For every pass/fail, 'no clashes', 'all connected', 'within limit' or"
+    " similar claim you made, write a NEW independent check from the spec"
+    " (do not reuse your earlier checker; use the strictest reading of the"
+    " rule, e.g. any geometric overlap or touching counts as a clash, every"
+    " required endpoint must be reached). If it disagrees with your claim, the"
+    " claim is wrong: fix the deliverable.\n"
+    "4. Re-derive each key input number (dimensions, grid/cell size, loads,"
+    " ratings, limits) directly from the source files and confirm your"
+    " deliverable uses it.\n"
+    "5. Never say a check passes unless you ran it and saw it pass in this"
+    " turn. State plainly anything you could not verify.\n"
+    "Keep every deliverable complete on disk at all times. Finish with the full"
+    " final summary again (deliverables and paths, key results, basis)."
+)
+
 
 class Run:
   """Tracks JSON stream events from a single Pi subprocess run."""
@@ -316,6 +445,45 @@ class Run:
       return
     if isinstance(event, dict):
       await self.on_event(event)
+
+
+async def verify(session: taskbridge.Session) -> tuple[str, bool] | None:
+  """Checks files pi changed in the task container; returns (findings, failed)."""
+  cmd = (
+      "PY=$(command -v python3 || command -v python) || exit 0\n"
+      f"$PY - {json.dumps(session.workdir)} {MARK} <<'HARNESS_VERIFY'\n"
+      + VERIFY_PY + "\nHARNESS_VERIFY\n"
+  )
+  try:
+    r = await session.exec(cmd, timeout_sec=VERIFY_TIMEOUT_SEC)
+  except taskbridge.Cancelled:
+    raise
+  except Exception as e:  # pylint: disable=broad-except
+    await session.log(f"verify: exec failed: {e}")
+    return None
+  data = None
+  for line in reversed((r.get("output") or "").strip().splitlines()):
+    try:
+      data = json.loads(line)
+      break
+    except ValueError:
+      continue
+  if not isinstance(data, dict):
+    await session.log(f"verify: no result: {(r.get('output') or '')[-300:]}")
+    return None
+  fails = data.get("fails", [])
+  oks = data.get("oks", [])
+  changed = data.get("changed", [])
+  await session.log(f"verify: {len(changed)} changed, {len(fails)} failed")
+  parts = []
+  if not changed:
+    parts.append(
+        "FAILED: no file in the task directory was created or changed. Every"
+        " deliverable the instruction asks for must be written to disk."
+    )
+  parts += [f"FAILED: {f}" for f in fails]
+  parts += [f"ok: {o}" for o in oks]
+  return "\n".join(parts), bool(fails or not changed)
 
 
 async def solve(session: taskbridge.Session) -> str:
@@ -391,6 +559,12 @@ async def solve(session: taskbridge.Session) -> str:
               else ""
           ),
       ]
+      try:
+        await session.exec(f"touch {MARK}", timeout_sec=30)
+      except taskbridge.Cancelled:
+        raise
+      except Exception:  # pylint: disable=broad-except
+        pass
       replies = 0
       run = None
       attempt = 0
@@ -450,6 +624,40 @@ async def solve(session: taskbridge.Session) -> str:
             f"pi: attempt {attempt} ended (code {done.code}, last stop"
             f" {run.last_stop}); resuming"
         )
+      # enforced verification + reviewer turns, continuing pi's conversation
+      rounds = 0
+      while (
+          replies
+          and rounds < MAX_REVIEW_ROUNDS
+          and not session.cancelled.is_set()
+          and (session.time_left() is None or session.time_left() > MIN_REVIEW_SEC)
+      ):
+        res = await verify(session)
+        findings, failed = res if res else ("", False)
+        # round 1 always runs (adversarial review); later rounds only on failures
+        if rounds and not failed:
+          break
+        rounds += 1
+        await session.log(
+            f"review: round {rounds} ({'failures' if failed else 'clean'})"
+        )
+        run = Run(session, model)
+        done = await taskbridge.run_process(
+            argv + ["--continue"],
+            session,
+            env=env,
+            cwd=str(work),
+            on_line=run.on_line,
+            stdin=REVIEW.format(
+                findings=findings
+                or "(automatic file checks found nothing to report)"
+            ).encode(),
+            stop_before_sec=STOP_BEFORE_SEC,
+            log_prefix="pi: ",
+        )
+        replies += run.replies
+        if done.stopped or run.last_stop == "error":
+          break
   if not replies:
     raise RuntimeError(
         f"pi exited with {done.code} before the model answered:"
