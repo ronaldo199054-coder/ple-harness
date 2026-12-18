@@ -69,6 +69,9 @@ jobs:
             sed -i "/^model_base_url:/d" entry/submission.yaml
             echo "model_base_url: ${{ inputs.model_base_url }}" >> entry/submission.yaml
           fi
+          # cap the agent at 4.5 h so setup + agent + verifier fit GitHub's 6 h job limit
+          echo 16200 > entry/ci_max_agent_sec
+          git -C entry add ci_max_agent_sec
           git -C entry -c user.name=ci -c user.email=ci@example.com commit -am "ci: local model" || true
       - name: Env file
         env:
@@ -188,6 +191,9 @@ jobs:
             sed -i "/^model_base_url:/d" entry/submission.yaml
             echo "model_base_url: ${{ inputs.model_base_url }}" >> entry/submission.yaml
           fi
+          # cap the agent at 4.5 h so setup + agent + verifier fit GitHub's 6 h job limit
+          echo 16200 > entry/ci_max_agent_sec
+          git -C entry add ci_max_agent_sec
           git -C entry -c user.name=ci -c user.email=ci@example.com commit -am "ci: local model" || true
       - name: Env file
         env:

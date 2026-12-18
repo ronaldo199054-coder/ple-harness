@@ -41,6 +41,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 import taskbridge
@@ -112,6 +113,25 @@ MCP_NOTE = (
 )
 MAX_ATTEMPTS = 3
 MIN_RESUME_SEC = 600
+# Optional extra wall-clock cap for our own CI only: GitHub Actions kills a job
+# at 6 h, which includes ~45 min of setup and the verifier, so a dev run that
+# uses the full task budget gets no score. The CI workflow writes this file
+# into its checkout; it is not in the repo, so official runs keep the task's
+# own agent_timeout_sec.
+CI_CAP_FILE = HERE / "ci_max_agent_sec"
+
+
+def apply_ci_cap(session: taskbridge.Session) -> None:
+  """Shortens the session deadline when the CI cap file is present."""
+  try:
+    cap = float(CI_CAP_FILE.read_text().strip())
+  except (OSError, ValueError):
+    return
+  if cap <= 0:
+    return
+  limit = time.monotonic() + cap
+  if session.deadline is None or limit < session.deadline:
+    session.deadline = limit
 # Rate-limit / quota stops. Pi's retry treats any error whose text says "quota
 # exceeded" or "billing" as permanent (pi-ai NON_RETRYABLE_PROVIDER_LIMIT_ERROR
 # _PATTERN), and the Gemini free tier's per-minute 429 says both, so Pi gives up
@@ -502,6 +522,7 @@ async def solve(session: taskbridge.Session) -> str:
   Raises:
     RuntimeError: If Pi exits before the model produces any assistant reply.
   """
+  apply_ci_cap(session)
   with tempfile.TemporaryDirectory(
       prefix="pi-",
       dir=os.environ.get("HOME") or None,
