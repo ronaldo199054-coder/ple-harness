@@ -669,8 +669,8 @@ def ifc_geom_checks(f, label):
         if len(ks) >= 10:
             C = (B[ks, :3] + B[ks, 3:]) / 2
             spread = C.max(0) - C.min(0)
-            if max(spread[0], spread[1]) < 0.1:
-                fails.append(f'{label}: all {len(ks)} {c} elements sit within {max(spread[0], spread[1])*1000:.0f} mm of each other in plan: placements are wrong (often placement coordinates written in metres while the project length unit is millimetres, or vice versa)')
+            if spread.max() < 0.1:
+                fails.append(f'{label}: all {len(ks)} {c} elements sit within {spread.max()*1000:.0f} mm of each other in 3D: placements are wrong (often placement coordinates written in metres while the project length unit is millimetres, or vice versa)')
     route = [i for i in ids if f.by_id(i).is_a('IfcFlowSegment') or f.by_id(i).is_a('IfcFlowFitting')]
     if not route: return
     rset = set(route)
