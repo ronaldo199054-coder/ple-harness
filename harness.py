@@ -33,6 +33,7 @@ custom `model` provider with `UNKNOWN_MODEL` limits.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import pathlib
@@ -89,7 +90,13 @@ NOTE = (
     " building footprints, and fix until the count is zero; for graphs, JSON or other schema'd data check that"
     " every reference (e.g. every edge endpoint) exists, required fields are"
     " present and types match the spec; run any checker, validator or test"
-    " the task provides. Re-derive every key number from the source files"
+    " the task provides. When the task names service entries or sources,"
+    " equipment that must be served, or required points (including ones you"
+    " read off drawings), also write them to /tmp/harness_requirements.json as"
+    " {{\"points\": [{{\"name\", \"x\", \"y\", \"units\": \"mm\"|\"m\","
+    " \"services\": [...]}}], \"equipment\": [{{\"name\", \"services\": [...],"
+    " \"reach_m\"}}]}} (outside the task directory, never in a deliverable);"
+    " the harness checks every routed network reaches them. Re-derive every key number from the source files"
     " (dimensions, cell sizes, loads, limits) rather than assuming them, and"
     " make sure your pass/fail conclusions follow from those numbers."
     " Do not stop until all of that"
@@ -285,9 +292,142 @@ MAX_REVIEW_ROUNDS = 3
 MIN_REVIEW_SEC = 900  # need this much time left to start a review round
 VERIFY_TIMEOUT_SEC = 300
 MARK = "/tmp/.harness_start_mark"
+# IFC2X3/IFC4/IFC4X3_ADD2 attribute counts, IfcElement and IfcRoot subtypes
+# (zlib+base64 JSON, generated from ifcopenshell 0.9 schema wrappers)
+IFC_SCHEMA_BLOB = (
+    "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"
+    "VP5ROYlfMPnwHXIK//nn/wHSvH1D"
+)
 VERIFY_PY = r"""
 import os, sys, json, zipfile, subprocess, tempfile, py_compile, io, time
 wd = sys.argv[1]; mark = sys.argv[2]
+import base64
+try: INSTR = base64.b64decode(sys.argv[3]).decode('utf-8', 'replace') if len(sys.argv) > 3 else ''
+except Exception: INSTR = ''
 since = os.path.getmtime(mark) if os.path.exists(mark) else 0
 SKIP = ('node_modules', '.git', '__pycache__', '.cache', 'site-packages')
 fails, oks, changed = [], [], []
@@ -412,6 +552,192 @@ def step_units(ents):
         if t == 'IFCCONVERSIONBASEDUNIT' and len(a) >= 2 and a[1] == ('E', 'LENGTHUNIT'):
             return None, f'conversion-based {a[2][1] if isinstance(a[2], tuple) else "?"}', []
     return None, '', ['the IfcUnitAssignment has no LENGTHUNIT (IfcSIUnit(*,.LENGTHUNIT.,$,.METRE.) or MILLI): graders reject IFC without a length unit']
+
+# --- schema-level STEP checks (pure Python; task containers may lack ifcopenshell) ---
+import base64 as _b64, zlib as _zlib, re as _re
+_SCH = json.loads(_zlib.decompress(_b64.b64decode('__SCHEMA_BLOB__')))
+_GUIDC = set('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$')
+def step_schema_name(text):
+    m = _re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", text[:5000], _re.I)
+    s = (m.group(1) if m else '').upper()
+    if s.startswith('IFC4X3'): return 'IFC4X3_ADD2'
+    if s.startswith('IFC4'): return 'IFC4'
+    if s.startswith('IFC2X3'): return 'IFC2X3'
+    return None
+def _s(v):
+    return v[1] if isinstance(v, tuple) and v[0] == 'S' else None
+def _r(v):
+    return v[1] if isinstance(v, tuple) and v[0] == 'R' else None
+def _rl(v):
+    return [x[1] for x in v if isinstance(x, tuple) and x[0] == 'R'] if isinstance(v, list) else []
+def step_semantics(ents, schema, label):
+    # Attribute counts, GlobalIds, spatial structure (storeys) and containment.
+    if not schema or schema not in _SCH['n']:
+        return
+    cnt, elem, roots = _SCH['n'][schema], set(_SCH['e'][schema]), set(_SCH['r'][schema])
+    badn, unknown = {}, {}
+    for eid, (t, a) in ents.items():
+        if not t.startswith('IFC'): continue
+        if t not in cnt:
+            unknown.setdefault(t, []).append(eid); continue
+        if len(a) != cnt[t]:
+            badn.setdefault((t, len(a), cnt[t]), []).append(eid)
+    for (t, n, want), ids in list(badn.items())[:10]:
+        fails.append(f'{label}: {len(ids)} {t} instance(s) (e.g. #{ids[0]}) have {n} attributes but {schema} defines {want}: every attribute after the first extra/missing one is read in the wrong slot (e.g. a storey Elevation or a building address becomes unset). Write exactly the schema attribute list (use ifcopenshell.api / create_entity with keyword arguments instead of hand-written STEP).')
+    if unknown:
+        fails.append(f'{label}: entity type(s) not instantiable in {schema}: ' + ', '.join(f'{t} (#{v[0]})' for t, v in list(unknown.items())[:8]))
+    # GlobalId: 22 chars of the IFC base64 alphabet, first char 0-3, unique
+    seen, badg, dupg = {}, [], []
+    for eid, (t, a) in ents.items():
+        if t not in roots or not a: continue
+        g = _s(a[0])
+        if g is None or len(g) != 22 or any(c not in _GUIDC for c in g) or g[0] not in '0123':
+            badg.append((eid, t, g))
+        elif g in seen: dupg.append((eid, seen[g]))
+        else: seen[g] = eid
+    if badg:
+        fails.append(f'{label}: {len(badg)} invalid GlobalId(s) (must be 22 chars of 0-9A-Za-z_$ with first char 0-3, i.e. a compressed 128-bit UUID; use ifcopenshell.guid.new()), e.g. ' + ', '.join(f'#{e} {t} {g!r}' for e, t, g in badg[:4]))
+    if dupg:
+        fails.append(f'{label}: {len(dupg)} duplicate GlobalId(s), e.g. ' + ', '.join(f'#{a}=#{b}' for a, b in dupg[:5]))
+    # spatial structure
+    parent, children = {}, {}
+    contained, decomposed = {}, set()
+    for eid, (t, a) in ents.items():
+        if t in ('IFCRELAGGREGATES', 'IFCRELNESTS') and len(a) >= 6:
+            p = _r(a[4])
+            for c in _rl(a[5]):
+                parent[c] = p; children.setdefault(p, []).append(c); decomposed.add(c)
+        elif t == 'IFCRELCONTAINEDINSPATIALSTRUCTURE' and len(a) >= 6:
+            s = _r(a[5])
+            for c in _rl(a[4]): contained[c] = s
+    T = lambda i: ents.get(i, ('?', []))[0]
+    nm = lambda i: _s(ents[i][1][2]) if i in ents and len(ents[i][1]) > 2 and _s(ents[i][1][2]) else f'#{i}'
+    storeys = [i for i, (t, a) in ents.items() if t == 'IFCBUILDINGSTOREY']
+    orphan = [i for i in storeys if T(parent.get(i)) not in ('IFCBUILDING', 'IFCBUILDINGSTOREY')]
+    if orphan:
+        fails.append(f'{label}: {len(orphan)} IfcBuildingStorey not aggregated into an IfcBuilding: {[nm(i) for i in orphan[:6]]}')
+    by_b = {}
+    for i in storeys:
+        by_b.setdefault(parent.get(i), []).append(i)
+    nst, noel = 0, []
+    for b, sts in by_b.items():
+        el, names = {}, {}
+        for i in sts:
+            a = ents[i][1]
+            e = a[9] if len(a) == cnt.get('IFCBUILDINGSTOREY', 10) and len(a) > 9 else None
+            if not isinstance(e, float):
+                noel.append(f'{nm(i)} (#{i}, attribute 10 = {a[9] if len(a) > 9 else "missing"!s:.20})')
+                continue
+            el.setdefault(round(e, 4), []).append(nm(i)); names.setdefault(nm(i), []).append(i)
+        bn = nm(b) if b else '(no building)'
+        for e, ns in el.items():
+            if len(ns) > 1:
+                fails.append(f'{label}: building {bn}: storeys {ns} share the same Elevation {e}: each storey of a building needs a distinct elevation')
+        for n, ids in names.items():
+            if len(ids) > 1:
+                fails.append(f'{label}: building {bn}: {len(ids)} storeys share the name {n!r}')
+        nst += len(sts)
+    if noel:
+        fails.append(f'{label}: {len(noel)} storey(s) have no readable Elevation, so graders see duplicate/undefined storey levels: {noel[:8]}; set IfcBuildingStorey.Elevation (10th attribute) to each storey level in project length units')
+    # containment: every physical element must sit in the spatial structure
+    loose, in_bld = [], []
+    for eid, (t, a) in ents.items():
+        if t not in elem: continue
+        if eid in contained:
+            if storeys and T(contained[eid]) == 'IFCBUILDING': in_bld.append(eid)
+            continue
+        p, k = eid, 0
+        while p in parent and p not in contained and k < 20: p = parent[p]; k += 1
+        if p in contained or T(p) in ('IFCBUILDINGSTOREY', 'IFCBUILDING', 'IFCSITE', 'IFCSPACE', 'IFCFACILITY', 'IFCFACILITYPART', 'IFCBRIDGE', 'IFCROAD', 'IFCRAILWAY', 'IFCMARINEFACILITY'):
+            continue
+        loose.append(eid)
+    if loose:
+        fails.append(f'{label}: {len(loose)} element(s) are in no spatial container (no IfcRelContainedInSpatialStructure to a storey/site/space, and not part of a contained assembly), e.g. ' + ', '.join(f'{T(i)} {nm(i)}' for i in loose[:6]))
+    if in_bld:
+        oks.append(f'{label}: WARNING {len(in_bld)} element(s) are contained directly in an IfcBuilding although storeys exist; check the required spatial structure')
+    oks.append(f'{label}: {schema} schema-level checks done: {len(ents)} entities, {nst} storeys in {len(by_b)} building(s)')
+
+# --- requirement points / equipment named in the task's own inputs ---
+_PT = _re.compile(r'(?i)\b(entry|entries|entrance|source|feed(?:er)?|point of connection|poc|service connection|riser|supply point|tie[- ]in)\b[^.\n]{0,80}?\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?\s*\)')
+_EQ = _re.compile(r'\b([A-Z]{2,6}-[A-Z]?\d{1,3}[A-Z]?)\b')
+def task_requirements(wd, since, instr_text):
+    pts, eqs, srcs = [], set(), []
+    texts = [('instruction', instr_text or '')]
+    for root, dirs, files in os.walk(wd):
+        dirs[:] = [d for d in dirs if d not in SKIP and not d.startswith('.') and d not in ('output', 'outputs', 'submission')]
+        for fn in files:
+            p = os.path.join(root, fn)
+            if not fn.lower().endswith(('.json', '.csv', '.txt', '.md', '.yaml', '.yml', '.tsv')): continue
+            try:
+                if os.path.getmtime(p) > since or os.path.getsize(p) > 2_000_000: continue
+                texts.append((os.path.relpath(p, wd), open(p, encoding='utf-8', errors='replace').read()))
+            except OSError: pass
+    for src, tx in texts:
+        for m in _PT.finditer(tx):
+            pts.append({'name': f'{m.group(1)} ({src})', 'xy': (float(m.group(2)), float(m.group(3))), 'decl': False})
+        if src != 'instruction':
+            eqs.update(_EQ.findall(tx))
+    try:
+        rq = json.load(open('/tmp/harness_requirements.json'))
+        for p in rq.get('points', []) or []:
+            sc = 0.001 if str(p.get('units', 'm')).lower().startswith('mm') else 1.0
+            pts.append({'name': str(p.get('name', 'declared point')), 'xy': (float(p['x']) * sc, float(p['y']) * sc), 'decl': True, 'services': p.get('services'), 'reach': float(p.get('reach_m', 2.5)), 'scaled': True})
+        for e in rq.get('equipment', []) or []:
+            if isinstance(e, dict): eqs.add(str(e.get('name'))); srcs.append(e)
+            else: eqs.add(str(e))
+    except Exception:
+        pass
+    return pts[:20], sorted(eqs)[:400], srcs
+REQ = None
+def req_geom_checks(boxes, info, groups, label):
+    import numpy as np
+    global REQ
+    if REQ is None:
+        REQ = task_requirements(wd, since, INSTR)
+    pts, eqs, srcs = REQ
+    names = {}
+    for i, (c, n, o) in info.items(): names.setdefault(n.upper(), i)
+    fam = {n.split('-')[0] for n in names if '-' in n}
+    miss = [e for e in eqs if e.split('-')[0] in fam and e.upper() not in names]
+    if miss:
+        fails.append(f'{label}: {len(miss)} item(s) listed in the task inputs are not in the model by name although the model has others of the same kind: {miss[:12]} (model every listed item, named as in the inputs, and connect it)')
+    G = {g: np.array([boxes[i] for i in gi]) for g, gi in groups.items()}
+    def dist(b, B):
+        d = np.maximum(0, np.maximum(B[:, :3] - b[3:], b[:3] - B[:, 3:]))
+        return float(np.sqrt((d ** 2).sum(1)).min())
+    def svc_ok(g, want):
+        return not want or any(str(w).lower() in g.lower() for w in want)
+    for e in srcs:
+        i = names.get(str(e.get('name')).upper())
+        if i is None: continue
+        reach = float(e.get('reach_m', 2.5))
+        for g, B in G.items():
+            if not e.get('services') or not svc_ok(g, e.get('services')): continue
+            d = dist(boxes[i], B)
+            if d > reach: fails.append(f'{label}: {e.get("name")} is {d:.2f} m from the nearest {g} element (declared reach {reach} m): it is not served')
+    if not pts or not G: return
+    allB = np.concatenate(list(G.values()))
+    lo, hi = allB[:, :2].min(0) - 3, allB[:, :2].max(0) + 3
+    for p in pts:
+        cand = [1.0] if p.get('scaled') else [1.0, 0.001]
+        xy = None
+        for sc in cand:
+            q = np.array(p['xy']) * sc
+            if (q >= lo).all() and (q <= hi).all(): xy = q; break
+        if xy is None:
+            oks.append(f'{label}: point {p["name"]} {p["xy"]} lies outside the routed extent in both m and mm readings; check it'); continue
+        res = []
+        for g, B in G.items():
+            if p.get('services') and not svc_ok(g, p['services']): continue
+            d = np.maximum(0, np.maximum(B[:, :2] - xy, xy - B[:, 3:5]))
+            dd = float(np.sqrt((d ** 2).sum(1)).min())
+            res.append((g, dd))
+        far = [(g, d) for g, d in res if d > p.get('reach', 2.5)]
+        msg = ', '.join(f'{g} {d:.2f} m' for g, d in res)
+        if far:
+            fails.append(f'{label}: required point {p["name"]} at {tuple(round(v, 3) for v in xy)} m: plan distance to nearest element per service: {msg}; services farther than {p.get("reach", 2.5)} m ({[g for g, _ in far]}) are not fed from it. Extend each network to that point (or state why the point does not apply).')
+        else:
+            oks.append(f'{label}: required point {p["name"]}: {msg}')
 
 def _num(v):
     return float(v) if isinstance(v, float) else 0.0
@@ -607,6 +933,10 @@ def step_check(text, label):
     for p in up: fails.append(f'{label}: units: {p}')
     if desc: oks.append(f'{label}: length unit {desc}')
     try:
+        step_semantics(ents, step_schema_name(text), label)
+    except Exception as e:
+        oks.append(f'{label}: schema-level checks could not run: {e!s:.160}')
+    try:
         foot = step_footprints(ents)
     except Exception as e:
         foot = []; oks.append(f'{label}: footprint extraction skipped: {e!s:.120}')
@@ -754,6 +1084,10 @@ def ifc_geom_checks(f, label):
             for j in np.nonzero(pen.min(1) > -0.025)[0]: par[fd(a)] = fd(gi[k + 1 + j])
         n = len({fd(i) for i in gi})
         comp.append(f'{g} {len(gi)} elements in {n} connected group(s)')
+    try:
+        req_geom_checks(boxes, info, groups, label)
+    except Exception as e:
+        oks.append(f'{label}: requirement checks could not run: {e!s:.160}')
     oks.append(f'{label}: clash check {len(route)} routed vs {len(other)} other elements: {len(hard)} hard, {len(rr)} cross-service' + (' (PARTIAL: time budget hit)' if partial else '') + '; connectivity: ' + '; '.join(comp) + ' (a service that must be one network should be 1 group; then check every required target is reached and covered)')
 def ifc_check(path, label):
     try:
@@ -777,10 +1111,15 @@ def ifc_check(path, label):
         except TypeError:
             ifcopenshell.validate.validate(f, log)
         st = log.statements
-        if st:
-            msgs = '; '.join(str(x.get('message', x) if isinstance(x, dict) else x)[:160] for x in st[:8])
-            fails.append(f'{label}: IFC schema validation reports {len(st)} issue(s): {msgs}')
-        else:
+        hard = [x for x in st if not (isinstance(x, dict) and str(x.get('type', '')).endswith('rule'))]
+        soft = [x for x in st if x not in hard]
+        if hard:
+            msgs = '; '.join(str(x.get('message', x) if isinstance(x, dict) else x)[:160] for x in hard[:8])
+            fails.append(f'{label}: IFC schema validation reports {len(hard)} schema error(s): {msgs}')
+        if soft:
+            msgs = '; '.join(str(x.get('attribute') or x.get('message'))[:120] for x in soft[:6])
+            oks.append(f'{label}: WARNING {len(soft)} express rule violation(s) (fix if the task requires express_rules=True to pass): {msgs}')
+        if not st:
             oks.append(f'{label}: IFC valid, {len(list(f))} entities')
     except ImportError as e:
         oks.append(f'{label}: ifcopenshell.validate unavailable ({e!s:.80}), schema not checked; opens with {len(list(f))} entities')
@@ -851,12 +1190,17 @@ for p in sorted(changed)[:200]:
     file_check(p, os.path.relpath(p, wd))
 print(json.dumps({'changed': [os.path.relpath(p, wd) for p in changed][:200], 'fails': fails, 'oks': oks[:60]}))
 """
+VERIFY_PY = VERIFY_PY.replace("__SCHEMA_BLOB__", IFC_SCHEMA_BLOB)
 REVIEW = (
     "The harness has independently checked your work. Do NOT stop yet.\n\n"
     "{findings}\n\n"
     "Now do a skeptical reviewer pass, as if a strict grader with hidden"
     " tests will re-check everything:\n"
-    "1. Fix every FAILED item above first; re-run the same check until it passes.\n"
+    "1. Fix every FAILED item above first, gate failures before anything else"
+    " (file/schema/IFC validity, units, storeys and containment, clashes,"
+    " connectivity and required entry points/equipment, missing deliverables):"
+    " a single gate failure scores zero, so do not polish or optimise until"
+    " each one is cleared; re-run the same check until it passes.\n"
     "2. Re-read the instruction line by line. For every requirement, write down"
     " the evidence on disk that it is met. Anything without evidence is not met;"
     " fix it.\n"
@@ -942,9 +1286,10 @@ class Run:
 
 async def verify(session: taskbridge.Session) -> tuple[str, bool] | None:
   """Checks files pi changed in the task container; returns (findings, failed)."""
+  instr_b64 = base64.b64encode((session.instruction or "")[:16000].encode()).decode()
   cmd = (
       "PY=$(command -v python3 || command -v python) || exit 0\n"
-      f"$PY - {json.dumps(session.workdir)} {MARK} <<'HARNESS_VERIFY'\n"
+      f"$PY - {json.dumps(session.workdir)} {MARK} {instr_b64} <<'HARNESS_VERIFY'\n"
       + VERIFY_PY + "\nHARNESS_VERIFY\n"
   )
   try:
