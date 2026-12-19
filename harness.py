@@ -82,7 +82,11 @@ NOTE = (
     " format, and answers every point asked. Validate structured outputs"
     " with real code before finishing: for IFC files load them with"
     " ifcopenshell and run its schema validation (ifcopenshell.validate) and"
-    " fix every error; for graphs, JSON or other schema'd data check that"
+    " fix every error, declare the project length unit (an IfcUnitAssignment"
+    " with a LENGTHUNIT) and keep every placement and dimension in that unit;"
+    " for routed or placed elements compute real clashes in world coordinates"
+    " (routes vs every other solid and vs other services) and roads vs"
+    " building footprints, and fix until the count is zero; for graphs, JSON or other schema'd data check that"
     " every reference (e.g. every edge endpoint) exists, required fields are"
     " present and types match the spec; run any checker, validator or test"
     " the task provides. Re-derive every key number from the source files"
@@ -282,18 +286,491 @@ MIN_REVIEW_SEC = 900  # need this much time left to start a review round
 VERIFY_TIMEOUT_SEC = 300
 MARK = "/tmp/.harness_start_mark"
 VERIFY_PY = r"""
-import os, sys, json, zipfile, subprocess, tempfile, py_compile, io
+import os, sys, json, zipfile, subprocess, tempfile, py_compile, io, time
 wd = sys.argv[1]; mark = sys.argv[2]
 since = os.path.getmtime(mark) if os.path.exists(mark) else 0
 SKIP = ('node_modules', '.git', '__pycache__', '.cache', 'site-packages')
 fails, oks, changed = [], [], []
+import time as _time
+DEADLINE = _time.time() + 250
+def step_parse(text):
+    # Minimal ISO-10303-21 reader: returns {id: (TYPE, args)} plus problems.
+    probs = []
+    head = text.lstrip()[:200].upper()
+    if not head.startswith('ISO-10303-21'):
+        probs.append('file does not start with ISO-10303-21;')
+    up = text.upper()
+    for tok in ('HEADER;', 'FILE_SCHEMA', 'DATA;', 'END-ISO-10303-21'):
+        if tok not in up: probs.append(f'missing {tok}')
+    i = up.find('DATA;'); body = text[i + 5:] if i >= 0 else text
+    recs, buf, q, n = [], [], False, len(body)
+    j = 0
+    while j < n:
+        c = body[j]
+        if q:
+            buf.append(c)
+            if c == "'":
+                if j + 1 < n and body[j + 1] == "'": buf.append("'"); j += 1
+                else: q = False
+        elif c == "'": q = True; buf.append(c)
+        elif c == ';': recs.append(''.join(buf).strip()); buf = []
+        elif c == '/' and j + 1 < n and body[j + 1] == '*':
+            k = body.find('*/', j + 2); j = n if k < 0 else k + 1
+        else: buf.append(c)
+        j += 1
+    ents, dup = {}, []
+    def args_of(s):
+        pos = [0]
+        def val():
+            while pos[0] < len(s) and s[pos[0]] in ' \r\n\t': pos[0] += 1
+            c = s[pos[0]]
+            if c == '(':
+                pos[0] += 1; out = []
+                while True:
+                    while s[pos[0]] in ' \r\n\t,': pos[0] += 1
+                    if s[pos[0]] == ')': pos[0] += 1; return out
+                    out.append(val())
+            if c == "'":
+                k = pos[0] + 1; o = []
+                while True:
+                    if s[k] == "'":
+                        if k + 1 < len(s) and s[k + 1] == "'": o.append("'"); k += 2; continue
+                        break
+                    o.append(s[k]); k += 1
+                pos[0] = k + 1; return ('S', ''.join(o))
+            if c == '#':
+                k = pos[0] + 1
+                while k < len(s) and s[k].isdigit(): k += 1
+                r = int(s[pos[0] + 1:k]); pos[0] = k; return ('R', r)
+            if c == '.':
+                k = s.index('.', pos[0] + 1); e = s[pos[0] + 1:k]; pos[0] = k + 1; return ('E', e)
+            if c in '$*': pos[0] += 1; return None
+            k = pos[0]
+            while k < len(s) and s[k] not in ',()': k += 1
+            tok = s[pos[0]:k].strip(); pos[0] = k
+            if k < len(s) and s[k] == '(':
+                pos[0] += 1; inner = []
+                while True:
+                    while s[pos[0]] in ' \r\n\t,': pos[0] += 1
+                    if s[pos[0]] == ')': pos[0] += 1; break
+                    inner.append(val())
+                return ('T', tok.upper(), inner)
+            try: return float(tok)
+            except ValueError: return ('X', tok)
+        return val()
+    for r in recs:
+        if not r.startswith('#') or '=' not in r: continue
+        a, b = r.split('=', 1)
+        try:
+            eid = int(a.strip()[1:])
+        except ValueError:
+            probs.append(f'bad entity id {a[:20]}'); continue
+        b = b.strip(); k = b.find('(')
+        if k < 0: probs.append(f'#{eid}: no argument list'); continue
+        try:
+            args = args_of(b[k:])
+        except Exception:
+            probs.append(f'#{eid}: cannot parse arguments'); continue
+        if eid in ents: dup.append(eid)
+        ents[eid] = (b[:k].strip().upper(), args)
+    if dup: probs.append(f'{len(dup)} duplicate entity id(s), e.g. {["#%d" % d for d in dup[:6]]}')
+    missing = set()
+    def refs(v):
+        if isinstance(v, tuple):
+            if v[0] == 'R': yield v[1]
+            elif v[0] == 'T':
+                for x in v[2]: yield from refs(x)
+        elif isinstance(v, list):
+            for x in v: yield from refs(x)
+    for eid, (t, a) in ents.items():
+        for r in refs(a):
+            if r not in ents: missing.add((eid, r))
+    if missing:
+        ex = sorted(missing)[:6]
+        probs.append(f'{len(missing)} reference(s) to undefined entities, e.g. ' + ', '.join(f'#{a}->#{b}' for a, b in ex))
+    return ents, probs
+
+UNIT_SCALE = {'MILLI': 1e-3, 'CENTI': 1e-2, 'DECI': 1e-1, 'KILO': 1e3, None: 1.0}
+def step_units(ents):
+    # Returns (scale_to_metre or None, description, problems).
+    def g(v):
+        return ents.get(v[1]) if isinstance(v, tuple) and v[0] == 'R' else None
+    projs = [a for t, a in ents.values() if t == 'IFCPROJECT']
+    if len(projs) != 1:
+        return None, '', [f'expected exactly one IfcProject, found {len(projs)}']
+    p = projs[0]
+    ua = g(p[8]) if len(p) > 8 else None
+    if not ua or ua[0] != 'IFCUNITASSIGNMENT':
+        return None, '', ['IfcProject.UnitsInContext is missing (no IfcUnitAssignment): add one with a LENGTHUNIT']
+    for u in ua[1][0] if ua[1] and isinstance(ua[1][0], list) else []:
+        e = g(u)
+        if not e: continue
+        t, a = e
+        if t == 'IFCSIUNIT' and len(a) >= 4 and a[1] == ('E', 'LENGTHUNIT'):
+            pre = a[2][1] if isinstance(a[2], tuple) else None
+            return UNIT_SCALE.get(pre, 1.0), f"{(pre or '').lower()}metre", []
+        if t == 'IFCCONVERSIONBASEDUNIT' and len(a) >= 2 and a[1] == ('E', 'LENGTHUNIT'):
+            return None, f'conversion-based {a[2][1] if isinstance(a[2], tuple) else "?"}', []
+    return None, '', ['the IfcUnitAssignment has no LENGTHUNIT (IfcSIUnit(*,.LENGTHUNIT.,$,.METRE.) or MILLI): graders reject IFC without a length unit']
+
+def _num(v):
+    return float(v) if isinstance(v, float) else 0.0
+def step_footprints(ents):
+    # World XY footprint polygons of products whose body is an extruded profile.
+    def g(v):
+        return ents.get(v[1]) if isinstance(v, tuple) and v[0] == 'R' else None
+    def coords(v):
+        e = g(v)
+        return [_num(x) for x in e[1][0]] if e and e[0] == 'IFCCARTESIANPOINT' else [0.0, 0.0, 0.0]
+    def axis(v):
+        # (origin(x,y), cos, sin) of an IfcAxis2Placement2D/3D, rotation about Z only
+        e = g(v)
+        if not e: return (0.0, 0.0, 1.0, 0.0)
+        a = e[1]; o = coords(a[0]) + [0, 0]
+        rd = g(a[2]) if e[0] == 'IFCAXIS2PLACEMENT3D' and len(a) > 2 else (g(a[1]) if len(a) > 1 else None)
+        c, s = 1.0, 0.0
+        if rd and rd[0] == 'IFCDIRECTION':
+            d = [_num(x) for x in rd[1][0]] + [0, 0]
+            L = (d[0] ** 2 + d[1] ** 2) ** 0.5 or 1.0; c, s = d[0] / L, d[1] / L
+        return (o[0], o[1], c, s)
+    def comp(T, pts):
+        x0, y0, c, s = T
+        return [(x0 + c * x - s * y, y0 + s * x + c * y) for x, y in pts]
+    def placement(v, depth=0):
+        e = g(v)
+        if not e or e[0] != 'IFCLOCALPLACEMENT' or depth > 30: return []
+        return [axis(e[1][1])] + placement(e[1][0], depth + 1)
+    def profile(v):
+        e = g(v)
+        if not e: return None
+        t, a = e
+        if t == 'IFCRECTANGLEPROFILEDEF':
+            X, Y = _num(a[3]) / 2, _num(a[4]) / 2
+            pts = [(-X, -Y), (X, -Y), (X, Y), (-X, Y)]
+            return comp(axis(a[2]), pts) if a[2] else pts
+        if t in ('IFCARBITRARYCLOSEDPROFILEDEF', 'IFCARBITRARYPROFILEDEFWITHVOIDS'):
+            cv = g(a[2])
+            if not cv: return None
+            if cv[0] == 'IFCPOLYLINE':
+                return [tuple(coords(p)[:2]) for p in cv[1][0]]
+            if cv[0] == 'IFCINDEXEDPOLYCURVE':
+                pl = g(cv[1][0])
+                if pl and pl[0].startswith('IFCCARTESIANPOINTLIST'):
+                    return [(_num(p[0]), _num(p[1])) for p in pl[1][0]]
+        return None
+    out = []
+    for eid, (t, a) in ents.items():
+        if len(a) < 7 or not isinstance(a[6], tuple) or a[6][0] != 'R': continue
+        pds = g(a[6])
+        if not pds or pds[0] != 'IFCPRODUCTDEFINITIONSHAPE': continue
+        name = a[2][1] if isinstance(a[2], tuple) and a[2][0] == 'S' else f'#{eid}'
+        for rv in pds[1][2] or []:
+            rep = g(rv)
+            if not rep or rep[0] != 'IFCSHAPEREPRESENTATION': continue
+            for iv in rep[1][3] or []:
+                it = g(iv)
+                if not it or it[0] != 'IFCEXTRUDEDAREASOLID': continue
+                pts = profile(it[1][0])
+                if not pts or len(pts) < 3: continue
+                if pts[0] == pts[-1]: pts = pts[:-1]
+                pts = comp(axis(it[1][1]), pts) if it[1][1] else pts
+                for T in placement(a[5]):
+                    pts = comp(T, pts)
+                out.append((name, t, pts))
+    return out
+
+def _pip(x, y, poly):
+    ins = False
+    for i in range(len(poly)):
+        x1, y1 = poly[i]; x2, y2 = poly[(i + 1) % len(poly)]
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1: ins = not ins
+    return ins
+def _dseg(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay; L = dx * dx + dy * dy
+    t = 0 if L == 0 else max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / L))
+    return ((px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2) ** 0.5
+def _dpoly(px, py, poly):
+    return min(_dseg(px, py, *poly[i], *poly[(i + 1) % len(poly)]) for i in range(len(poly)))
+
+ROADY = ('road', 'drive', 'street', 'access', 'lane', 'path', 'fire_lane', 'aisle')
+PTKEYS = ('geom', 'geometry', 'coordinates', 'points', 'polyline', 'path', 'vertices', 'centerline', 'centreline', 'line')
+def _poly_of(d):
+    for k in PTKEYS:
+        v = d.get(k)
+        if isinstance(v, dict): v = v.get('coordinates') or v.get('points')
+        if isinstance(v, list) and len(v) >= 2 and all(isinstance(p, (list, tuple)) and len(p) >= 2 and all(isinstance(c, (int, float)) for c in p[:2]) for p in v):
+            return [(float(p[0]), float(p[1])) for p in v]
+    return None
+def walk_json(o, fn, depth=0):
+    if depth > 12: return
+    fn(o)
+    if isinstance(o, dict):
+        for v in o.values(): walk_json(v, fn, depth + 1)
+    elif isinstance(o, list):
+        for v in o[:5000]: walk_json(v, fn, depth + 1)
+
+def graph_checks(obj, label):
+    # Dangling node/edge references in any nested graph; network 'via' ids.
+    found = []
+    def fn(o):
+        if not isinstance(o, dict): return
+        nodes = o.get('nodes') if 'nodes' in o else o.get('vertices')
+        edges = o.get('edges') if 'edges' in o else o.get('links')
+        if isinstance(nodes, list) and isinstance(edges, list): found.append((nodes, edges))
+    walk_json(obj, fn)
+    lines = set()
+    def fl(o):
+        if isinstance(o, dict) and o.get('id') is not None and _poly_of(o): lines.add(str(o['id']))
+    walk_json(obj, fl)
+    for nodes, edges in found:
+        ids = set()
+        for n in nodes:
+            if isinstance(n, dict):
+                for k in ('id', 'name', 'key'):
+                    if k in n: ids.add(str(n[k])); break
+            else: ids.add(str(n))
+        bad, via, deg = [], [], {i: 0 for i in ids}
+        for e in edges:
+            if isinstance(e, dict):
+                for k in ('source', 'target', 'from', 'to', 'u', 'v', 'start', 'end'):
+                    if k in e and not isinstance(e[k], (dict, list)):
+                        s = str(e[k])
+                        if s not in ids: bad.append(f'{k}={e[k]}')
+                        else: deg[s] += 1
+                for k in ('via', 'route', 'network', 'line', 'path_id'):
+                    if k in e and isinstance(e[k], (str, int)) and lines and str(e[k]) not in lines: via.append(f'{k}={e[k]}')
+            elif isinstance(e, (list, tuple)) and len(e) >= 2:
+                for x in e[:2]:
+                    if not isinstance(x, (dict, list)) and str(x) not in ids: bad.append(str(x))
+                    elif str(x) in deg: deg[str(x)] += 1
+        if bad: fails.append(f'{label}: {len(bad)} graph edge endpoint(s) reference missing nodes, e.g. {bad[:6]}')
+        if via: fails.append(f'{label}: {len(via)} graph edge(s) name a route/network id that does not exist, e.g. {via[:6]}')
+        iso = [i for i, d in deg.items() if d == 0]
+        oks.append(f'{label}: graph has {len(ids)} nodes, {len(edges)} edges' + (f'; nodes with no edge: {iso[:10]} (check the task requires them to be connected)' if iso else ''))
+
+def site_checks(obj, foot, label):
+    # Roads/linear networks vs building footprints, and road network continuity.
+    roads = []
+    def fn(o):
+        if not isinstance(o, dict): return
+        pl = _poly_of(o)
+        if not pl: return
+        kind = ' '.join(str(o.get(k, '')) for k in ('type', 'kind', 'class', 'category', 'network', 'layer')).lower()
+        rid = str(o.get('id') or o.get('name') or '?')
+        if any(w in kind for w in ROADY) or (not kind.strip() and 'road' in rid.lower()):
+            w = 0.0
+            for k in ('width_m', 'width', 'w'):
+                if isinstance(o.get(k), (int, float)): w = float(o[k]); break
+            roads.append((rid, pl, w))
+    walk_json(obj, fn)
+    if not roads: return
+    n_bad, warn = 0, []
+    for rid, pl, w in roads:
+        for name, cls, poly in foot:
+            hit, corr = False, 0.0
+            for (ax, ay), (bx, by) in zip(pl, pl[1:]):
+                L = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
+                k = max(2, min(4000, int(L / 0.25) + 2))
+                for i in range(k):
+                    x = ax + (bx - ax) * i / (k - 1); y = ay + (by - ay) * i / (k - 1)
+                    d = _dpoly(x, y, poly)
+                    if _pip(x, y, poly) or d <= 0.05: hit = True
+                    if w > 0: corr = max(corr, w / 2 - d if not _pip(x, y, poly) else w / 2 + d)
+                if hit: break
+            if hit:
+                n_bad += 1; fails.append(f'{label}: road "{rid}" centreline enters or touches the footprint of {cls} "{name}" (roads must stay clear of building/structure footprints; stop spurs short of the footprint edge, with any required clearance)')
+            elif corr > 0.1:
+                warn.append(f'{rid} vs {name} by {corr:.2f}')
+    # continuity: union-find on shared vertices / vertex on another road
+    par = list(range(len(roads)))
+    def fd(x):
+        while par[x] != x: par[x] = par[par[x]]; x = par[x]
+        return x
+    for i, (_, a, _) in enumerate(roads):
+        for j, (_, b, _) in enumerate(roads):
+            if j <= i: continue
+            touch = any(_dseg(px, py, *b[k], *b[k + 1]) < 0.5 for px, py in a for k in range(len(b) - 1)) or \
+                    any(_dseg(px, py, *a[k], *a[k + 1]) < 0.5 for px, py in b for k in range(len(a) - 1))
+            if touch: par[fd(i)] = fd(j)
+    comps = {}
+    for i, r in enumerate(roads): comps.setdefault(fd(i), []).append(r[0])
+    msg = f'{label}: {len(roads)} road polyline(s) checked against {len(foot)} footprint(s): {n_bad} conflict(s); road network has {len(comps)} connected component(s)'
+    if warn: msg += f'; WARNING road width (centreline +/- width/2) overlaps footprints: {warn[:8]}, check the task\'s setback/clearance rules'
+    if len(comps) > 1: msg += f' {list(comps.values())[:6]} (a continuous network usually must be one component)'
+    oks.append(msg)
+
+def step_check(text, label):
+    ents, probs = step_parse(text)
+    for p in probs: fails.append(f'{label}: STEP: {p}')
+    if not ents: return
+    scale, desc, up = step_units(ents)
+    for p in up: fails.append(f'{label}: units: {p}')
+    if desc: oks.append(f'{label}: length unit {desc}')
+    try:
+        foot = step_footprints(ents)
+    except Exception as e:
+        foot = []; oks.append(f'{label}: footprint extraction skipped: {e!s:.120}')
+    if scale and scale != 1.0:
+        foot = [(n, c, [(x * scale, y * scale) for x, y in p]) for n, c, p in foot]
+    # JSON payloads embedded in string attributes (property sets etc.)
+    for eid, (t, a) in ents.items():
+        stack = list(a)
+        while stack:
+            v = stack.pop()
+            if isinstance(v, list): stack.extend(v)
+            elif isinstance(v, tuple) and v[0] == 'T': stack.extend(v[2])
+            elif isinstance(v, tuple) and v[0] == 'S' and v[1][:1] in '{[' and len(v[1]) > 20:
+                s = v[1].replace('\\X2\\', '').replace('\\X0\\', '')
+                try: obj = json.loads(s)
+                except Exception:
+                    fails.append(f'{label}: #{eid} {t} holds a JSON-looking string that does not parse'); continue
+                graph_checks(obj, f'{label}#{eid} JSON')
+                if foot: site_checks(obj, foot, f'{label}#{eid} JSON')
+
+def ifc_geom_checks(f, label):
+    # World-space clash / stacking / connectivity checks for routed elements.
+    import time
+    import numpy as np
+    import ifcopenshell.geom
+    t0 = time.time()
+    SKIPC = ('IfcSpatialElement', 'IfcSpatialStructureElement', 'IfcOpeningElement', 'IfcVirtualElement', 'IfcAnnotation', 'IfcGrid', 'IfcSpace', 'IfcFeatureElement', 'IfcSpatialZone')
+    s = ifcopenshell.geom.settings(); s.set('use-world-coords', True)
+    it = ifcopenshell.geom.iterator(s, f, 1)
+    boxes, tris, boxy, info = {}, {}, {}, {}
+    if not it.initialize():
+        oks.append(f'{label}: no geometry could be generated for clash checks'); return
+    partial = False
+    while True:
+        sh = it.get()
+        try:
+            el = f.by_id(sh.id)
+            v = np.asarray(sh.geometry.verts, dtype=float).reshape(-1, 3)
+            fc = np.asarray(sh.geometry.faces, dtype=int).reshape(-1, 3)
+            if len(v) and not any(el.is_a(c) for c in SKIPC):
+                lo, hi = v.min(0), v.max(0)
+                boxes[sh.id] = np.concatenate([lo, hi]); tris[sh.id] = v[fc]
+                T = v[fc]; vol = abs(np.einsum('ij,ij->i', T[:, 0], np.cross(T[:, 1], T[:, 2])).sum()) / 6
+                bv = float(np.prod(np.maximum(hi - lo, 1e-9)))
+                boxy[sh.id] = vol >= 0.97 * bv
+                info[sh.id] = (el.is_a(), el.Name or f'#{sh.id}', el.ObjectType or str(getattr(el, 'PredefinedType', '') or ''))
+        except Exception:
+            pass
+        if time.time() > DEADLINE - 120: partial = True; break
+        if not it.next(): break
+    if not boxes: return
+    ids = list(boxes); B = np.array([boxes[i] for i in ids])
+    lo, hi = B[:, :3].min(0), B[:, 3:].max(0)
+    oks.append(f'{label}: world extent {hi[0]-lo[0]:.2f} x {hi[1]-lo[1]:.2f} x {hi[2]-lo[2]:.2f} m over {len(ids)} elements (check this matches the real size; a 1000x error means placements and units disagree)')
+    # stacking: many elements of one class at (almost) the same spot
+    from collections import defaultdict
+    byc = defaultdict(list)
+    for k, i in enumerate(ids): byc[info[i][0]].append(k)
+    for c, ks in byc.items():
+        if len(ks) >= 10:
+            C = (B[ks, :3] + B[ks, 3:]) / 2
+            spread = C.max(0) - C.min(0)
+            if max(spread[0], spread[1]) < 0.1:
+                fails.append(f'{label}: all {len(ks)} {c} elements sit within {max(spread[0], spread[1])*1000:.0f} mm of each other in plan: placements are wrong (often placement coordinates written in metres while the project length unit is millimetres, or vice versa)')
+    route = [i for i in ids if f.by_id(i).is_a('IfcFlowSegment') or f.by_id(i).is_a('IfcFlowFitting')]
+    if not route: return
+    rset = set(route)
+    other = [i for i in ids if i not in rset]
+    TOL = 0.002
+    def tri_box(Tr, b):
+        # SAT test: does any triangle intersect the open box b (lo,hi)?
+        if len(Tr) == 0: return False
+        c = (b[:3] + b[3:]) / 2; h = (b[3:] - b[:3]) / 2
+        V = Tr - c
+        tmin, tmax = V.min(1), V.max(1)
+        m = np.all((tmin < h) & (tmax > -h), axis=1)
+        if not m.any(): return False
+        V = V[m]
+        E = [V[:, 1] - V[:, 0], V[:, 2] - V[:, 1], V[:, 0] - V[:, 2]]
+        n = np.cross(E[0], E[1])
+        d = np.einsum('ij,ij->i', n, V[:, 0]); r = np.abs(n) @ h
+        ok = np.abs(d) < r
+        I = np.eye(3)
+        for e in E:
+            for a in I:
+                ax = np.cross(a, e)
+                p = np.einsum('ikj,j->ik', V, ax)
+                rr = np.abs(ax) @ h
+                ok &= ~((p.min(1) >= rr) | (p.max(1) <= -rr))
+        return bool(ok.any())
+    def clash(a, b):
+        ba, bb = boxes[a], boxes[b]
+        p = np.minimum(ba[3:], bb[3:]) - np.maximum(ba[:3], bb[:3])
+        if p.min() <= TOL: return 0.0
+        if boxy[a] and boxy[b]: return float(p.min())
+        if boxy[a]:
+            sh = ba.copy(); sh[:3] += TOL; sh[3:] -= TOL
+            return float(p.min()) if tri_box(tris[b], sh) else 0.0
+        if boxy[b]:
+            sh = bb.copy(); sh[:3] += TOL; sh[3:] -= TOL
+            return float(p.min()) if tri_box(tris[a], sh) else 0.0
+        return float(p.min())  # both non-box: bounding-box approximation
+    OB = np.array([boxes[i] for i in other]) if other else np.zeros((0, 6))
+    hard = []
+    for r in route:
+        if time.time() > DEADLINE - 60: partial = True; break
+        b = boxes[r]
+        if len(OB):
+            pen = np.minimum(OB[:, 3:], b[3:]) - np.maximum(OB[:, :3], b[:3])
+            for k in np.nonzero(pen.min(1) > TOL)[0]:
+                d = clash(r, other[k])
+                if d > 0: hard.append((r, other[k], d))
+    svc = lambda i: f'{info[i][0]}:{info[i][2]}'
+    RB = np.array([boxes[i] for i in route])
+    rr = []
+    for k, a in enumerate(route):
+        if time.time() > DEADLINE - 40: partial = True; break
+        pen = np.minimum(RB[k + 1:, 3:], boxes[a][3:]) - np.maximum(RB[k + 1:, :3], boxes[a][:3])
+        for j in np.nonzero(pen.min(1) > TOL)[0]:
+            b = route[k + 1 + j]
+            if svc(a) != svc(b):
+                d = clash(a, b)
+                if d > 0: rr.append((a, b, d))
+    from collections import Counter
+    if hard:
+        cnt = Counter(info[o][0] for _, o, _ in hard)
+        ex = '; '.join(f'{info[r][1]} x {info[o][0]} {info[o][1]} ({d*1000:.0f} mm)' for r, o, d in sorted(hard, key=lambda x: -x[2])[:8])
+        fails.append(f'{label}: {len(hard)} hard clash(es) between routed segments/fittings and other solids (overlap > 2 mm), by obstacle class {dict(cnt.most_common(8))}; worst: {ex}. Move or re-tier the routes until this count is 0.')
+    if rr:
+        cnt = Counter(tuple(sorted((svc(a), svc(b)))) for a, b, _ in rr)
+        ex = '; '.join(f'{info[a][1]} x {info[b][1]} ({d*1000:.0f} mm)' for a, b, d in rr[:6])
+        fails.append(f'{label}: {len(rr)} clash(es) between routes of different services {dict(cnt.most_common(6))}; e.g. {ex}')
+    # connectivity per service (segments touching within 25 mm)
+    groups = defaultdict(list)
+    for r in route: groups[svc(r)].append(r)
+    comp = []
+    for g, gi in groups.items():
+        par = {i: i for i in gi}
+        def fd(x):
+            while par[x] != x: par[x] = par[par[x]]; x = par[x]
+            return x
+        G = np.array([boxes[i] for i in gi])
+        for k, a in enumerate(gi):
+            pen = np.minimum(G[k + 1:, 3:], boxes[a][3:]) - np.maximum(G[k + 1:, :3], boxes[a][:3])
+            for j in np.nonzero(pen.min(1) > -0.025)[0]: par[fd(a)] = fd(gi[k + 1 + j])
+        n = len({fd(i) for i in gi})
+        comp.append(f'{g} {len(gi)} elements in {n} connected group(s)')
+    oks.append(f'{label}: clash check {len(route)} routed vs {len(other)} other elements: {len(hard)} hard, {len(rr)} cross-service' + (' (PARTIAL: time budget hit)' if partial else '') + '; connectivity: ' + '; '.join(comp) + ' (a service that must be one network should be 1 group; then check every required target is reached and covered)')
 def ifc_check(path, label):
     try:
-        import ifcopenshell, ifcopenshell.validate
+        if os.path.getsize(path) <= 40_000_000:
+            step_check(open(path, encoding='utf-8', errors='replace').read(), label)
     except Exception as e:
-        oks.append(label + ': ifcopenshell not importable, IFC schema not checked'); return
+        oks.append(f'{label}: STEP text checks skipped: {e!s:.200}')
+    try:
+        import ifcopenshell
+    except Exception as e:
+        oks.append(label + ': ifcopenshell not importable, IFC schema and clash geometry not checked (text-level checks above still apply)'); return
     try:
         f = ifcopenshell.open(path)
+    except Exception as e:
+        fails.append(f'{label}: IFC cannot be opened by ifcopenshell: {e!s:.300}'); return
+    try:
+        import ifcopenshell.validate
         log = ifcopenshell.validate.json_logger()
         try:
             ifcopenshell.validate.validate(f, log, express_rules=True)
@@ -305,31 +782,27 @@ def ifc_check(path, label):
             fails.append(f'{label}: IFC schema validation reports {len(st)} issue(s): {msgs}')
         else:
             oks.append(f'{label}: IFC valid, {len(list(f))} entities')
+    except ImportError as e:
+        oks.append(f'{label}: ifcopenshell.validate unavailable ({e!s:.80}), schema not checked; opens with {len(list(f))} entities')
     except Exception as e:
-        fails.append(f'{label}: IFC cannot be opened/validated: {e!s:.300}')
+        fails.append(f'{label}: IFC schema validation failed to run: {e!s:.300}')
+    if time.time() < DEADLINE - 150:
+        try:
+            ifc_geom_checks(f, label)
+        except Exception as e:
+            oks.append(f'{label}: clash/geometry checks could not run: {e!s:.200}')
+    else:
+        oks.append(f'{label}: clash/geometry checks skipped (verify time budget used)')
 def json_check(data, label):
     try:
         obj = json.loads(data)
     except Exception as e:
         fails.append(f'{label}: invalid JSON: {e!s:.200}'); return
-    if isinstance(obj, dict):
-        nodes = obj.get('nodes') or obj.get('vertices')
-        edges = obj.get('edges') or obj.get('links')
-        if isinstance(nodes, list) and isinstance(edges, list):
-            ids = set()
-            for n in nodes:
-                if isinstance(n, dict):
-                    for k in ('id', 'name', 'key'):
-                        if k in n: ids.add(str(n[k])); break
-                else: ids.add(str(n))
-            bad = []
-            for e in edges:
-                if isinstance(e, dict):
-                    for k in ('source', 'target', 'from', 'to', 'u', 'v', 'start', 'end'):
-                        if k in e and not isinstance(e[k], (dict, list)) and str(e[k]) not in ids: bad.append(f'{k}={e[k]}')
-            if bad:
-                fails.append(f'{label}: {len(bad)} edge endpoint(s) reference missing nodes, e.g. {bad[:6]}')
     oks.append(f'{label}: JSON parses')
+    try:
+        graph_checks(obj, label)
+    except Exception as e:
+        oks.append(f'{label}: graph checks could not run: {e!s:.200}')
 def file_check(path, label, data=None):
     low = label.lower()
     try:
